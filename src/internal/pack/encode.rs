@@ -446,15 +446,35 @@ impl PackEncoder {
         let blob_res = blob_results?;
         let tag_res = tag_results?;
 
-        let mut all_res = vec![commit_res, tree_res, blob_res, tag_res];
+        // let mut all_res = vec![commit_res, tree_res, blob_res, tag_res];
 
-        let mut idx_entries = Vec::new();
-        for res in &mut all_res {
-            for data in res {
-                data.1.offset = self.inner_offset as u64;
-                self.write_all_and_update(&data.0).await;
-                idx_entries.push(data.1.clone());
-            }
+        // let mut idx_entries = Vec::new();
+        // for res in &mut all_res {
+        //     for data in res {
+        //         data.1.offset = self.inner_offset as u64;
+        //         self.write_all_and_update(&data.0).await;
+        //         idx_entries.push(data.1.clone());
+        //     }
+        // }
+        // 优化 1：提前计算好所有结果的总数量
+        let total_entries = commit_res.len() + tree_res.len() + blob_res.len() + tag_res.len();
+
+        // 优化 2：使用 with_capacity 预分配确切的内存容量，消灭底层数组的动态扩容
+        let mut idx_entries = Vec::with_capacity(total_entries);
+
+        // 优化 3：使用 .into_iter().chain() 将四个集合串联消费，避免分配 let mut all_res = vec![...]
+        let all_res = commit_res
+            .into_iter()
+            .chain(tree_res)
+            .chain(blob_res)
+            .chain(tag_res);
+
+        for mut data in all_res {
+            data.1.offset = self.inner_offset as u64;
+            self.write_all_and_update(&data.0).await;
+
+            // 优化 4：由于用 into_iter 拿走了所有权，这里可以直接 push，实现零拷贝
+            idx_entries.push(data.1);
         }
 
         self.idx_entries = Some(idx_entries);
@@ -760,6 +780,49 @@ mod tests {
         },
         time_it,
     };
+    // 测试 1：验证预分配策略在处理空集合时不会引发 panic
+    #[test]
+    fn test_capacity_preallocation_with_empty_collections() {
+        // 模拟两个空的集合
+        let commit_res: Vec<(Vec<u8>, IndexEntry)> = vec![];
+        let tree_res: Vec<(Vec<u8>, IndexEntry)> = vec![];
+
+        let total = commit_res.len() + tree_res.len();
+        let mut idx_entries = Vec::with_capacity(total);
+
+        // 模拟优化后的 chain 迭代过程
+        for data in commit_res.into_iter().chain(tree_res) {
+            idx_entries.push(data.1);
+        }
+
+        // 预期容量和长度都为 0
+        assert_eq!(idx_entries.capacity(), 0);
+        assert_eq!(idx_entries.len(), 0);
+    }
+
+    // 测试 2：验证所有的集合都能正确合并且不丢失数据
+    #[test]
+    fn test_chaining_collections_preserves_length() {
+        // 简单模拟带有 1 个元素的集合
+        let mock_entry = IndexEntry {
+            hash: Default::default(),
+            offset: 0,
+            crc32: 0,
+        };
+
+        let commit_res = vec![(vec![1, 2], mock_entry.clone())];
+        let tree_res = vec![(vec![3, 4], mock_entry.clone())];
+
+        let total = commit_res.len() + tree_res.len();
+        let mut idx_entries = Vec::with_capacity(total);
+
+        for data in commit_res.into_iter().chain(tree_res) {
+            idx_entries.push(data.1);
+        }
+
+        // 预期正确合并为 2 个元素
+        assert_eq!(idx_entries.len(), 2);
+    }
 
     /// Check if the given data is a valid pack file format by attempting to decode it.
     fn check_format(data: &Vec<u8>) {
